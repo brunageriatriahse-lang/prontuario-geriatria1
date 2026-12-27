@@ -573,7 +573,7 @@ function ehLinhaControlada(linha) {
 }
 
 // ---- Solicitação de exames: separa laboratoriais (todos na MESMA folha) dos demais (uma folha para cada) ----
-const EXAMES_LAB_REGEX = /^(laborat[óo]rio|eas\b|rac\b|urocultura|sum[áa]rio de urina|pesquisa de sangue oculto|psa\b|hemograma|glicemia|hemoglobina glicada|hba1c|ureia|creatinina|tsh|t4|vitamina|b12|[áa]cido|cpk|ferro\b|ferritina|colesterol|triglicer|pcr\b|tgo|tgp|bilirrubina|vdrl|anti[- ]|hbsag|eletroforese|reticul[óo]citos|bicarbonato|pth|dhl|tibic|ist\b|ttpa|tp\b|fosfatase|amilase|prote[íi]na|s[óo]dio)/i;
+const EXAMES_LAB_REGEX = /^(laborat[óo]rio|eas\b|rac\b|urocultura|sum[áa]rio de urina|pesquisa de sangue oculto|psa\b|hemograma|glicemia|hemoglobina glicada|hba1c|ureia|creatinina|tsh|t4|vitamina|b12|[áa]cido|cpk|ferro\b|ferritina|colesterol|triglicer|pcr\b|tgo|tgp|bilirrubina|vdrl|anti[- ]|hbsag|eletroforese|reticul[óo]citos|bicarbonato|pth|dhl|tibic|ist\b|ttpa|tp\b|fosfatase|amilase|prote[íi]na|s[óo]dio|pot[áa]ssio|magn[ée]sio|f[óo]sforo|c[áa]lcio|bnp|nt-?probnp|d-?d[ií]mero|troponina|cortisol|albumina|lactato|gasometria|testosterona|[íi]ons)/i;
 
 function classificarExame(linha) {
   const t = garantirString(linha).trim();
@@ -598,16 +598,95 @@ function expandirItensExames(texto) {
   return itens;
 }
 
-// Monta as folhas: laboratoriais juntos (em blocos de até maxPorFolha linhas), cada exame especial em folha própria.
-function montarPaginasExames(itens, maxPorFolha) {
-  const max = maxPorFolha || 9;
-  const sel = (itens || []).filter(i => i.marcado && garantirString(i.texto).trim());
-  const labs = sel.filter(i => i.grupo === "lab").map(i => i.texto.trim());
-  const esp = sel.filter(i => i.grupo !== "lab").map(i => i.texto.trim());
-  const paginas = [];
-  for (let k = 0; k < labs.length; k += max) paginas.push(labs.slice(k, k + max).join("\n"));
-  esp.forEach(e => paginas.push(e));
-  return paginas;
+// Separa os exames marcados: laboratoriais vão na folha de RECEITA (várias linhas, quebradas em blocos que cabem
+// numa página); imagem/procedimentos vão na folha de EXAME ESPECIAL (uma folha para cada exame).
+const MAX_LABS_POR_FOLHA = 72; // 2 colunas x 36 linhas
+function separarExamesSelecionados(itens) {
+  const sel = (Array.isArray(itens) ? itens : []).filter(i => i && i.marcado && garantirString(i.texto).trim());
+  const labs = sel.filter(i => i.grupo === "lab").map(i => garantirString(i.texto).trim());
+  const especiais = sel.filter(i => i.grupo !== "lab").map(i => garantirString(i.texto).trim());
+  return { labs, especiais };
+}
+function contarFolhasExames(sep) {
+  return Math.ceil(sep.labs.length / MAX_LABS_POR_FOLHA) + sep.especiais.length;
+}
+
+// Folha "SOLICITAÇÃO DE EXAMES LABORATORIAIS" do modelo de receita (receitas.docx): usa a própria tabela do modelo
+// (logotipo, "RECEITUÁRIO", paciente, rodapé) e troca a lista fixa pelos exames escolhidos.
+async function preencherExamesLabDocx({ nome, exames }) {
+  await carregarJSZip();
+  const resp = await buscarModeloDocx('/receitas.docx');
+  if (!resp.ok) throw new Error('Modelo Word de receita nao encontrado');
+  const zip = await window.JSZip.loadAsync(await resp.arrayBuffer());
+  const xmlOriginal = await zip.file('word/document.xml').async('string');
+  const iBody = xmlOriginal.indexOf('<w:body>') + '<w:body>'.length;
+  const iSect = xmlOriginal.lastIndexOf('<w:sectPr');
+  const prefixo = xmlOriginal.slice(0, iBody);
+  const sufixo = xmlOriginal.slice(iSect);
+  const corpo = xmlOriginal.slice(iBody, iSect);
+  const iTitulo = corpo.indexOf('SOLICITAÇÃO DE EXAMES LABORATORIAIS');
+  if (iTitulo < 0) throw new Error('Folha de exames laboratoriais nao encontrada no modelo de receita');
+  const iTbl = corpo.lastIndexOf('<w:tbl>', iTitulo);
+  const iTblFim = corpo.indexOf('</w:tbl>', iTitulo) + '</w:tbl>'.length;
+  const tabela = corpo.slice(iTbl, iTblFim);
+
+  const textoDe = pg => (pg.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) || []).map(t => t.replace(/<[^>]+>/g, '')).join('');
+  const paragrafos = [];
+  const re = /<w:p[ >][\s\S]*?<\/w:p>/g;
+  let m;
+  while ((m = re.exec(tabela)) !== null) paragrafos.push({ ini: m.index, fim: m.index + m[0].length, xml: m[0], txt: textoDe(m[0]) });
+  const iTit = paragrafos.findIndex(p => p.txt.includes('SOLICITAÇÃO DE EXAMES LABORATORIAIS'));
+  const iRod = paragrafos.findIndex((p, k) => k > iTit && /^Av\. Conselheiro/.test(p.txt.trim()));
+  if (iTit < 0 || iRod < 0 || iRod <= iTit + 1) throw new Error('Estrutura da folha de exames laboratoriais mudou no modelo');
+  const semCor = p => !/<w:color w:val="(?!auto)/.test(p.xml);
+  const examesModelo = paragrafos.slice(iTit + 1, iRod);
+  const idxPrimeiro = Math.max(0, examesModelo.findIndex(semCor));
+  const modeloPrimeiro = examesModelo[idxPrimeiro];          // 1ª linha: mantém o espaço após o título
+  const modeloDemais = examesModelo.slice(idxPrimeiro + 1).find(semCor) || modeloPrimeiro; // demais: sem espaço extra
+  const antes = tabela.slice(0, paragrafos[iTit + 1].ini);
+  const depois = tabela.slice(paragrafos[iRod].ini);
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  // Duas colunas: cada linha da folha tem o exame da coluna esquerda, uma tabulação e o da coluna direita
+  const POS_COLUNA2 = 5300;
+  const linhaXml = (esq, dir, ehPrimeira) => {
+    const mod = (ehPrimeira ? modeloPrimeiro : modeloDemais).xml;
+    const abre = mod.match(/^<w:p[^>]*>/)[0].replace(/ w14:(paraId|textId)="[^"]*"/g, '');
+    let pPr = (mod.match(/<w:pPr>[\s\S]*?<\/w:pPr>/) || ['<w:pPr></w:pPr>'])[0];
+    const tabs = '<w:tabs><w:tab w:val="left" w:pos="' + POS_COLUNA2 + '"/></w:tabs>';
+    if (pPr.includes('<w:spacing')) pPr = pPr.replace('<w:spacing', tabs + '<w:spacing');
+    else if (pPr.includes('<w:rPr>')) pPr = pPr.replace('<w:rPr>', tabs + '<w:rPr>');
+    else pPr = pPr.replace('</w:pPr>', tabs + '</w:pPr>');
+    const rPr = (mod.match(/<w:r[ >][^]*?(<w:rPr>[\s\S]*?<\/w:rPr>)/) || [null, ''])[1];
+    const run = t => '<w:r>' + rPr + '<w:t xml:space="preserve">' + esc(t) + '</w:t></w:r>';
+    let corpoP = run(esq);
+    if (dir) corpoP += '<w:r>' + rPr + '<w:tab/></w:r>' + run(dir);
+    return abre + pPr + corpoP + '</w:p>';
+  };
+
+  function montarFolha(linhas, folhaIdx) {
+    const metade = Math.ceil(linhas.length / 2);
+    const linhasXml = [];
+    for (let k = 0; k < metade; k++) linhasXml.push(linhaXml(linhas[k], linhas[k + metade] || '', k === 0));
+    let t = antes + linhasXml.join('') + depois;
+    t = t.replace(/(<w:id w:val=")(\d+)("\/>)/g, (mm, a, n, c) => a + (parseInt(n) + folhaIdx * 1000) + c);
+    // campo "Paciente": no modelo é uma referência (REF) ao cadastro; aqui vira texto simples com o nome
+    const nomeUp = String(nome || '').toUpperCase();
+    const szNome = tamanhoFonteNomePaciente(nomeUp);
+    const runNome = '<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="' + szNome + '"/><w:szCs w:val="' + szNome + '"/></w:rPr><w:t xml:space="preserve">' + esc(nomeUp) + '</w:t></w:r>';
+    t = t.replace(/<w:fldSimple[^>]*BM_PACIENTE[^>]*>[\s\S]*?<\/w:fldSimple>/, runNome);
+    return t;
+  }
+
+  const lista = (exames || []).map(l => garantirString(l).trim()).filter(Boolean);
+  const blocos = [];
+  for (let k = 0; k < lista.length; k += MAX_LABS_POR_FOLHA) blocos.push(lista.slice(k, k + MAX_LABS_POR_FOLHA));
+  if (blocos.length === 0) blocos.push(['.']);
+  const quebra = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="2"/></w:rPr><w:br w:type="page"/></w:r></w:p>';
+  const fim = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>';
+  const corpoFinal = blocos.map((b, k) => montarFolha(b, k)).join(quebra) + fim;
+  zip.file('word/document.xml', prefixo + corpoFinal + sufixo);
+  const out = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
+  return new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
 }
 
 async function preencherExamesDocx({ nome, prontuario, maeNome, idade, sexo, exames, paginas }) {
@@ -3620,16 +3699,21 @@ export default function App() {
     setPrintDoc({ type: "receitaRapida", meds });
   }
 
-  // Exames (Word): "paginas" já vem agrupado (laboratoriais juntos, especiais um por folha)
-  async function gerarExamesWord(paginas) {
+  // Exames (Word): somente imagem/especiais, na folha de EXAME ESPECIAL (uma folha para cada). Laboratoriais não entram no Word.
+  async function gerarExamesWord(sep) {
     const i = activePatient.ident;
     const idadeAtual = calcIdade(i.dn);
-    const blob = await preencherExamesDocx({
-      nome: i.nome || "", prontuario: i.prontuario || "",
-      maeNome: i.maeNome || "", idade: idadeAtual != null ? idadeAtual : "",
-      sexo: i.sexo || "", paginas,
-    });
-    baixarBlob(blob, nomeArquivoDocumento("EXAMES", i.nome));
+    const gerados = [];
+    if (sep.especiais.length > 0) {
+      const blob = await preencherExamesDocx({
+        nome: i.nome || "", prontuario: i.prontuario || "",
+        maeNome: i.maeNome || "", idade: idadeAtual != null ? idadeAtual : "",
+        sexo: i.sexo || "", paginas: sep.especiais,
+      });
+      baixarBlob(blob, nomeArquivoDocumento("EXAMES ESPECIAIS", i.nome));
+      gerados.push("especiais");
+    }
+    return gerados;
   }
 
   function abrirModalExames() {
@@ -3666,8 +3750,9 @@ export default function App() {
 
       const examesTexto = (activeConsulta.plano || {}).solicito || "";
       if (examesTexto.trim()) {
-        const paginas = montarPaginasExames(expandirItensExames(examesTexto));
-        await gerarExamesWord(paginas); feitos.push("Exames");
+        const gerados = await gerarExamesWord(separarExamesSelecionados(expandirItensExames(examesTexto)));
+        if (gerados.length) feitos.push("Exames especiais (imagem)");
+        else avisos.push("Exames: nenhum exame especial/de imagem no pedido (laboratoriais não saem no Word).");
       } else avisos.push("Exames: campo \"2. Solicito\" do Plano vazio.");
     } catch (e) {
       avisos.push("Erro: " + e.message);
@@ -4205,7 +4290,8 @@ export default function App() {
       })()}
       {showExamesModal && activePatient && (() => {
         const atualizar = (id, patch) => setItensExames(prev => prev.map(x => x.id === id ? { ...x, ...patch } : x));
-        const paginasPrev = montarPaginasExames(itensExames);
+        const sepPrev = separarExamesSelecionados(itensExames);
+        const totalFolhas = contarFolhasExames(sepPrev);
         const labs = itensExames.filter(x => x.grupo === "lab");
         const esp = itensExames.filter(x => x.grupo !== "lab");
         const linhaItem = (it) => (
@@ -4224,37 +4310,37 @@ export default function App() {
                 <button onClick={fechar}><i className="ti ti-x" aria-hidden="true"></i></button>
               </div>
               <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginBottom: "12px" }}>
-                Desmarque o que não quer pedir, edite o texto, ou use ↔ para mudar o exame de folha. Laboratoriais saem todos na mesma folha; os demais, uma folha para cada.
+                Desmarque o que não quer pedir, edite o texto, ou use ↔ para mudar o exame de folha. O Word gera apenas os exames especiais/de imagem (uma folha para cada). Os laboratoriais saem só em Imprimir, na folha de receita.
               </div>
               {labs.length > 0 && (
                 <div style={{ marginBottom: "14px" }}>
-                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Laboratoriais — mesma folha</div>
+                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Laboratoriais — só Imprimir (folha de receita)</div>
                   {labs.map(linhaItem)}
                 </div>
               )}
               {esp.length > 0 && (
                 <div style={{ marginBottom: "14px" }}>
-                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Imagem, procedimentos e outros — uma folha para cada</div>
+                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Imagem, procedimentos e outros — Word e Imprimir (folha de exame especial, uma para cada)</div>
                   {esp.map(linhaItem)}
                 </div>
               )}
               <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginBottom: "10px" }}>
-                Serão geradas <strong>{paginasPrev.length}</strong> folha(s).
+                Serão geradas <strong>{totalFolhas}</strong> folha(s): {Math.ceil(sepPrev.labs.length / MAX_LABS_POR_FOLHA)} de receita (laboratoriais) + {sepPrev.especiais.length} de exame especial.
               </div>
               <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
                 <button onClick={fechar} style={{ fontSize: "13px" }}>Cancelar</button>
                 <button
-                  disabled={paginasPrev.length === 0}
-                  onClick={() => { fechar(); setPrintDoc({ type: "examesRapido", paginas: paginasPrev }); }}
+                  disabled={totalFolhas === 0}
+                  onClick={() => { fechar(); setPrintDoc({ type: "examesRapido", labs: sepPrev.labs, especiais: sepPrev.especiais }); }}
                   style={{ fontSize: "13px", display: "flex", alignItems: "center", gap: "6px" }}
                 >
                   <i className="ti ti-printer" aria-hidden="true"></i>Imprimir
                 </button>
                 <button
-                  disabled={gerandoExames || paginasPrev.length === 0}
+                  disabled={gerandoExames || sepPrev.especiais.length === 0}
                   onClick={async () => {
                     setGerandoExames(true);
-                    try { await gerarExamesWord(paginasPrev); fechar(); }
+                    try { await gerarExamesWord(sepPrev); fechar(); }
                     catch (e) { console.error(e); alert("Erro ao gerar solicitação de exames: " + e.message); }
                     finally { setGerandoExames(false); }
                   }}
@@ -10050,6 +10136,7 @@ function PlanoTab({ consulta, updateConsulta, patient }) {
       PREVENCAO_ESPECIFICA[k].forEach(it => {
         const limpo = it.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
         if (!limpo || /^exame dos p[eé]s$/i.test(limpo) || /^fib-4$/i.test(limpo)) return;
+        if (SOLICITO_OPTS.some(o => o.label.toLowerCase() === limpo.toLowerCase())) return; // já existe como opção fixa acima
         const chave = limpo.toLowerCase();
         if (vistos.has(chave)) return;
         vistos.add(chave); out.push(limpo);
@@ -11772,7 +11859,7 @@ function ListaMedicacoesSimplificada({ patient, consulta, onClose }) {
 function PrintDocRenderer({ doc, patient, consulta, onClose, ambulatorio, nomeAmbulatorioSelecionado }) {
   if (doc.type === "consultaCompleta") return <ConsultaCompletaPrint patient={patient} consulta={consulta} onClose={onClose} ambulatorio={ambulatorio} nomeAmbulatorioSelecionado={nomeAmbulatorioSelecionado} />;
   if (doc.type === "receitaRapida") return <ReceitaRapidaPrint patient={patient} meds={doc.meds} onClose={onClose} />;
-  if (doc.type === "examesRapido") return <ExamesRapidoPrint patient={patient} paginas={doc.paginas} onClose={onClose} />;
+  if (doc.type === "examesRapido") return <ExamesRapidoPrint patient={patient} labs={doc.labs} especiais={doc.especiais} onClose={onClose} />;
   if (doc.type === "sugestoesIA") return <SugestoesCondutaIA patient={patient} consulta={consulta} onClose={onClose} />;
   if (doc.type === "listaMedicacoesSimplificada") return <ListaMedicacoesSimplificada patient={patient} consulta={consulta} onClose={onClose} />;
   return null;
@@ -11885,7 +11972,6 @@ function ReceitaRapidaPrint({ patient, meds, onClose }) {
       <div style={{ marginBottom: "14px", fontSize: "12px" }}>
         {i.prontuario ? <>Prontuário: {i.prontuario} · </>: null}{i.maeNome ? <>Mãe: {i.maeNome} · </> : null}Data: {new Date().toLocaleDateString("pt-BR")}
       </div>
-      <div style={{ textAlign: "center", marginBottom: "14px" }}>USO ORAL</div>
       <div style={{ paddingLeft: "8px" }}>
         {linhas.map((l, k) => l === "" ? <div key={k} style={{ height: "10px" }} /> : <div key={k} style={{ marginBottom: "2px", fontWeight: /^TOMAR\b/i.test(l) ? 400 : 600 }}>{l}</div>)}
       </div>
@@ -11894,22 +11980,42 @@ function ReceitaRapidaPrint({ patient, meds, onClose }) {
   );
 }
 
-// Impressão rápida das solicitações de exames: uma folha por item de "paginas" (laboratoriais podem ter várias linhas)
-function ExamesRapidoPrint({ patient, paginas, onClose }) {
+// Impressão rápida dos exames: laboratoriais em folha de receita; imagem/especiais em folha própria (uma para cada)
+function ExamesRapidoPrint({ patient, labs, especiais, onClose }) {
   const i = patient.ident || {};
   const idade = calcIdade(i.dn);
-  const lista = (paginas && paginas.length) ? paginas : ["."];
+  const hoje = new Date().toLocaleDateString("pt-BR");
+  const blocosLab = [];
+  const listaLabs = Array.isArray(labs) ? labs : [];
+  for (let k = 0; k < listaLabs.length; k += MAX_LABS_POR_FOLHA) blocosLab.push(listaLabs.slice(k, k + MAX_LABS_POR_FOLHA));
+  const listaEsp = Array.isArray(especiais) ? especiais : [];
+  const total = blocosLab.length + listaEsp.length;
+  let n = 0;
+  const quebra = () => { n++; return n < total ? { pageBreakAfter: "always", breakAfter: "page" } : {}; };
   return (
     <PrintShell title="Solicitação de exames" onClose={onClose}>
-      {lista.map((pg, k) => (
-        <div key={k} style={{ pageBreakAfter: k < lista.length - 1 ? "always" : "auto", breakAfter: k < lista.length - 1 ? "page" : "auto" }}>
-          <DocHeader title="SOLICITAÇÃO DE EXAMES" />
+      {blocosLab.map((bloco, k) => (
+        <div key={"lab" + k} style={quebra()}>
+          <DocHeader title="RECEITUÁRIO" />
+          <div style={{ marginBottom: "10px" }}><strong>Paciente:</strong> {i.nome || ""}</div>
+          <div style={{ textAlign: "center", fontWeight: 700, marginBottom: "14px" }}>SOLICITAÇÃO DE EXAMES LABORATORIAIS</div>
+          <div style={{ paddingLeft: "8px", columnCount: 2, columnGap: "24px" }}>{bloco.map((l, j) => <div key={j} style={{ marginBottom: "2px", breakInside: "avoid" }}>{l}</div>)}</div>
+          <DocFooter />
+        </div>
+      ))}
+      {listaEsp.map((ex, k) => (
+        <div key={"esp" + k} style={quebra()}>
+          <DocHeader title="SOLICITAÇÃO E AUTORIZAÇÃO DE EXAMES ESPECIAIS" />
           <div style={{ marginBottom: "4px" }}><strong>Paciente:</strong> {i.nome || ""}</div>
           <div style={{ marginBottom: "14px", fontSize: "12px" }}>
-            {i.prontuario ? <>Prontuário: {i.prontuario} · </> : null}{idade != null ? <>Idade: {idade} · </> : null}{i.sexo ? <>Sexo: {i.sexo} · </> : null}Setor: GERIATRIA · Data: {new Date().toLocaleDateString("pt-BR")}
+            {i.prontuario ? <>Registro: {i.prontuario} · </> : null}{i.maeNome ? <>Mãe: {i.maeNome} · </> : null}{idade != null ? <>Idade: {idade} · </> : null}{i.sexo ? <>Sexo: {i.sexo} · </> : null}Setor: GERIATRIA · Data: {hoje}
           </div>
           <div style={{ fontWeight: 700, marginBottom: "6px" }}>EXAME SOLICITADO</div>
-          <div style={{ paddingLeft: "8px", whiteSpace: "pre-wrap" }}>{pg}</div>
+          <div style={{ paddingLeft: "8px", marginBottom: "40px" }}>{ex}</div>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", marginTop: "40px" }}>
+            <div>Carimbo e Assinatura do Solicitante</div>
+            <div>Carimbo e Assinatura da Chefia</div>
+          </div>
           <DocFooter />
         </div>
       ))}
