@@ -6865,6 +6865,7 @@ function AgaTab({ consulta, updateConsulta, sexoPaciente, patient }) {
     "npiImpactoCuidador","sarcfForca","sarcfCaminhada","sarcfLevantarCadeira",
     "sarcfEscadas","sarcfQuedas","mnaPerdaApetite","mnaPerdaPeso","mnaMobilidade",
     "mnaEstresse","mnaCognicao","perguntaSurpresa",
+    "autopercepcaoSaude","solidao","sobrecargaCuidador",
     // FRAIL
     "fatigue","resistance","ambulation","illness","loss",
   ]);
@@ -6877,6 +6878,29 @@ function AgaTab({ consulta, updateConsulta, sexoPaciente, patient }) {
     }
     return { ...p, aga: novaAga };
   });
+
+  // Escala numérica 0–10 (chips). Clicar de novo no valor marcado limpa o campo.
+  const escala0a10 = (campo, valor) => (
+    <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+      {["0","1","2","3","4","5","6","7","8","9","10"].map(v => (
+        <button
+          key={v}
+          type="button"
+          onClick={() => set(campo, String(valor) === v ? "" : v)}
+          style={{
+            fontSize: "13px", minWidth: "36px", padding: "5px 10px", borderRadius: "14px",
+            fontWeight: String(valor) === v ? 700 : 400,
+            background: String(valor) === v ? "var(--color-background-info)" : "var(--color-background-secondary)",
+            color: String(valor) === v ? "var(--color-text-info)" : "var(--color-text-primary)",
+            border: `1px solid ${String(valor) === v ? "var(--color-border-info)" : "var(--color-border-tertiary)"}`,
+          }}
+        >
+          {v}
+        </button>
+      ))}
+    </div>
+  );
+  const temDadosZarit = !!aga.zaritTotal || Object.values(aga.zarit || {}).some(v => v !== undefined && v !== "");
 
   const AIVD_ITEMS = ["Telefone","Transporte","Compras","Preparar refeições","Tarefas domésticas","Trabalhos manuais","Lavar roupas","Medicações","Finanças"];
   const ABVD_ITEMS = ["Banho","Vestir-se","Higiene pessoal","Transferência","Continência","Alimentação"];
@@ -7499,7 +7523,17 @@ function AgaTab({ consulta, updateConsulta, sexoPaciente, patient }) {
         )}
       </SectionCard>
 
-      <SectionCard title="Zarit (ZBI-12) — sobrecarga do cuidador" icon="ti-hand-heart" defaultOpen={false}>
+      <SectionCard title="Cuidador" icon="ti-hand-heart">
+        <Field label="">
+          <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "14px", cursor: "pointer" }}>
+            <input type="checkbox" checked={!!aga.sobrecargaCuidador} onChange={e => set("sobrecargaCuidador", e.target.checked ? true : "")} />
+            Sobrecarga do cuidador (abre a escala de Zarit)
+          </label>
+        </Field>
+      </SectionCard>
+
+      {(aga.sobrecargaCuidador || temDadosZarit) && (
+      <SectionCard title="Zarit (ZBI-12) — sobrecarga do cuidador" icon="ti-hand-heart" defaultOpen={true}>
         <p style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginTop: 0, marginBottom: "10px" }}>
           Versão curta validada (12 itens) do Zarit Burden Interview. Aplicar com o cuidador principal quando houver dependência funcional/cognitiva relevante. Cada item: 0 (nunca) a 4 (quase sempre).
         </p>
@@ -7564,6 +7598,7 @@ function AgaTab({ consulta, updateConsulta, sexoPaciente, patient }) {
           );
         })()}
       </SectionCard>
+      )}
 
       <SectionCard title="Sono" icon="ti-moon">
         <Field label="">
@@ -7875,6 +7910,28 @@ function AgaTab({ consulta, updateConsulta, sexoPaciente, patient }) {
           onChange={v => set("sexualidade", v)}
           opcoes={["Atividade sexual", "Libido", "Disfunção sexual", "Dor durante relação", "IST prévias"]}
         />
+      </SectionCard>
+
+      <SectionCard title="Autopercepção de saúde" icon="ti-heart-rate-monitor">
+        <Field label="Como o(a) paciente avalia a própria saúde hoje? (0–10)" hint="0 = pior saúde possível · 10 = melhor saúde possível">
+          {escala0a10("autopercepcaoSaude", aga.autopercepcaoSaude)}
+          <PontuacaoAnterior campo="autopercepcaoSaude" sufixo="/10" />
+        </Field>
+        <Row>
+          <Field label="O que melhora">
+            <textarea rows={2} value={aga.autopercepcaoMelhora || ""} onChange={e => set("autopercepcaoMelhora", e.target.value)} placeholder="O que o(a) paciente refere que melhora a sua saúde/bem-estar..." />
+          </Field>
+          <Field label="O que piora">
+            <textarea rows={2} value={aga.autopercepcaoPiora || ""} onChange={e => set("autopercepcaoPiora", e.target.value)} placeholder="O que o(a) paciente refere que piora a sua saúde/bem-estar..." />
+          </Field>
+        </Row>
+      </SectionCard>
+
+      <SectionCard title="Solidão" icon="ti-user-question">
+        <Field label="Quanto se sente sozinho(a)? (0–10)" hint="0 = nada solitário(a) · 10 = extremamente solitário(a)">
+          {escala0a10("solidao", aga.solidao)}
+          <PontuacaoAnterior campo="solidao" sufixo="/10" />
+        </Field>
       </SectionCard>
 
       <SectionCard title="Cuidados paliativos — triagem" icon="ti-flower">
@@ -12001,6 +12058,22 @@ function ConsultaCompletaPrint({ patient, consulta, onClose, ambulatorio, nomeAm
         const classificacao = total <= 20 ? "Sobrecarga ausente/leve" : total <= 40 ? "Sobrecarga moderada" : "Sobrecarga severa";
         return <div><strong>Zarit (ZBI-12):</strong> {total}/48 — {classificacao}</div>;
       })()}
+      {/* Sobrecarga do cuidador (marcada sem escala aplicada) */}
+      {aga.sobrecargaCuidador && !aga.zaritTotal && (
+        <div><strong>Sobrecarga do cuidador:</strong> referida/identificada (escala de Zarit não aplicada)</div>
+      )}
+      {/* Autopercepção de saúde (0–10) */}
+      {(aga.autopercepcaoSaude !== undefined && aga.autopercepcaoSaude !== "" || aga.autopercepcaoMelhora || aga.autopercepcaoPiora) && (
+        <div>
+          <strong>Autopercepção de saúde:</strong> {aga.autopercepcaoSaude !== undefined && aga.autopercepcaoSaude !== "" ? `${aga.autopercepcaoSaude}/10` : "—"}
+          {aga.autopercepcaoMelhora && <div style={{ fontSize: "11px" }}>O que melhora: {aga.autopercepcaoMelhora}</div>}
+          {aga.autopercepcaoPiora && <div style={{ fontSize: "11px" }}>O que piora: {aga.autopercepcaoPiora}</div>}
+        </div>
+      )}
+      {/* Solidão (0–10) */}
+      {aga.solidao !== undefined && aga.solidao !== "" && (
+        <div><strong>Solidão:</strong> {aga.solidao}/10</div>
+      )}
       {/* Pergunta Surpresa — triagem paliativa */}
       {aga.perguntaSurpresa && (
         <div>
