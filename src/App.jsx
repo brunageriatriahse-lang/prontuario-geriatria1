@@ -575,11 +575,13 @@ function ehLinhaControlada(linha) {
 // ---- Solicitação de exames: separa laboratoriais (todos na MESMA folha) dos demais (uma folha para cada) ----
 const EXAMES_LAB_REGEX = /^(laborat[óo]rio|eas\b|rac\b|urocultura|sum[áa]rio de urina|pesquisa de sangue oculto|psa\b|hemograma|glicemia|hemoglobina glicada|hba1c|ureia|creatinina|tsh|t4|vitamina|b12|[áa]cido|cpk|ferro\b|ferritina|colesterol|triglicer|pcr\b|tgo|tgp|bilirrubina|vdrl|anti[- ]|hbsag|eletroforese|reticul[óo]citos|bicarbonato|pth|dhl|tibic|ist\b|ttpa|tp\b|fosfatase|amilase|prote[íi]na|s[óo]dio|pot[áa]ssio|magn[ée]sio|f[óo]sforo|c[áa]lcio|bnp|nt-?probnp|d-?d[ií]mero|troponina|cortisol|albumina|lactato|gasometria|testosterona|[íi]ons)/i;
 
+const EXAMES_IMAGEM_REGEX = /(^|[^a-zà-ú])(rx|r-x|raio[- ]?x|radiografia|tc|tomografia|rnm|rm|resson[âa]ncia|ultra-?ss?on\w*|us|usg|ecografia|eco(tt|te|cardio\w*|doppler)?|doppler|dmo|densitometria|mamografia|cintilografia|pet(-?ct)?|angio\w*|arteriografia|flebografia|colonoscopia|endoscopia|ecg|eletrocardiograma|mapa|holter|mrpa|espirometria|polissonografia|ergom[ée]trico|eeg|eletroencefalograma|eletroneuromiografia|enmg|citologia|bi[óo]psia|audiometria|fundoscopia|mapeamento de retina|cateterismo|broncoscopia|cistoscopia)(?![a-zà-ú])/i;
+
 function classificarExame(linha) {
   const t = garantirString(linha).trim();
-  if (EXAMES_LAB_REGEX.test(t)) return "lab";
-  if (EXAMES_LABORATORIAIS_PADRAO.some(x => x.toLowerCase() === t.toLowerCase())) return "lab";
-  return "esp";
+  // Imagem e procedimentos (colonoscopia, ECG, MAPA, espirometria...) vão para a folha de exame especial; laboratoriais vão na folha de receita.
+  if (EXAMES_IMAGEM_REGEX.test(t)) return "esp";
+  return "lab";
 }
 
 // Transforma o campo "2. Solicito" em itens editáveis. A linha "Laboratório" vira o painel padrão completo.
@@ -3751,8 +3753,8 @@ export default function App() {
       const examesTexto = (activeConsulta.plano || {}).solicito || "";
       if (examesTexto.trim()) {
         const gerados = await gerarExamesWord(separarExamesSelecionados(expandirItensExames(examesTexto)));
-        if (gerados.length) feitos.push("Exames especiais (imagem)");
-        else avisos.push("Exames: nenhum exame especial/de imagem no pedido (laboratoriais não saem no Word).");
+        if (gerados.length) feitos.push("Exames especiais (imagem e procedimentos)");
+        else avisos.push("Exames: nenhum exame de imagem ou procedimento no pedido (laboratoriais não saem no Word).");
       } else avisos.push("Exames: campo \"2. Solicito\" do Plano vazio.");
     } catch (e) {
       avisos.push("Erro: " + e.message);
@@ -4298,7 +4300,7 @@ export default function App() {
           <div key={it.id} style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
             <input type="checkbox" checked={it.marcado} onChange={e => atualizar(it.id, { marcado: e.target.checked })} />
             <input value={it.texto} onChange={e => atualizar(it.id, { texto: e.target.value })} style={{ flex: 1, fontSize: "12px" }} />
-            <button type="button" title={it.grupo === "lab" ? "Mover para folha própria" : "Mover para a folha dos laboratoriais"} onClick={() => atualizar(it.id, { grupo: it.grupo === "lab" ? "esp" : "lab" })} style={{ fontSize: "11px" }}>↔</button>
+            <button type="button" title={it.grupo === "lab" ? "Mover para folha de exame especial" : "Mover para a folha de receita"} onClick={() => atualizar(it.id, { grupo: it.grupo === "lab" ? "esp" : "lab" })} style={{ fontSize: "11px" }}>↔</button>
           </div>
         );
         const fechar = () => setShowExamesModal(false);
@@ -4310,7 +4312,7 @@ export default function App() {
                 <button onClick={fechar}><i className="ti ti-x" aria-hidden="true"></i></button>
               </div>
               <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginBottom: "12px" }}>
-                Desmarque o que não quer pedir, edite o texto, ou use ↔ para mudar o exame de folha. O Word gera apenas os exames especiais/de imagem (uma folha para cada). Os laboratoriais saem só em Imprimir, na folha de receita.
+                Desmarque o que não quer pedir, edite o texto, ou use ↔ para mudar o exame de folha. O Word gera os exames de imagem e procedimentos (uma folha para cada). Os laboratoriais saem só em Imprimir, na folha de receita.
               </div>
               {labs.length > 0 && (
                 <div style={{ marginBottom: "14px" }}>
@@ -4320,7 +4322,7 @@ export default function App() {
               )}
               {esp.length > 0 && (
                 <div style={{ marginBottom: "14px" }}>
-                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Imagem, procedimentos e outros — Word e Imprimir (folha de exame especial, uma para cada)</div>
+                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Imagem e procedimentos — Word e Imprimir (folha de exame especial, uma para cada)</div>
                   {esp.map(linhaItem)}
                 </div>
               )}
