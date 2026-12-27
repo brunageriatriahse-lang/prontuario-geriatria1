@@ -396,17 +396,47 @@ function tamanhoFonteNomePaciente(nome) {
   return 12;
 }
 
-async function preencherReceitasDocx({ nome, prontuario, maeNome, idade, sexo, medicacoes }) {
-  if (!window.JSZip) {
-    await new Promise((res, rej) => {
-      const s = document.createElement('script');
-      s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
-      s.onload = res;
-      s.onerror = () => rej(new Error('Falha ao carregar JSZip'));
-      document.head.appendChild(s);
-    });
+// Carrega o JSZip uma única vez: primeiro do próprio site (/jszip.min.js, se existir na pasta public),
+// depois de dois servidores externos como reserva. Fica guardado em memória para as próximas gerações.
+let _jszipPromise = null;
+function carregarJSZip() {
+  if (window.JSZip) return Promise.resolve(window.JSZip);
+  if (_jszipPromise) return _jszipPromise;
+  const fontes = ['/jszip.min.js', 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js', 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js'];
+  _jszipPromise = (async () => {
+    for (const src of fontes) {
+      try {
+        await new Promise((res, rej) => {
+          const el = document.createElement('script');
+          el.src = src; el.onload = res; el.onerror = () => { el.remove(); rej(new Error('falhou')); };
+          document.head.appendChild(el);
+        });
+        if (window.JSZip) return window.JSZip;
+      } catch (e) { /* tenta a próxima fonte */ }
+    }
+    _jszipPromise = null;
+    throw new Error('Falha ao carregar JSZip');
+  })();
+  return _jszipPromise;
+}
+
+// Baixa cada modelo Word uma única vez por sessão (o arquivo é guardado em memória).
+const _modelosDocx = {};
+async function buscarModeloDocx(url) {
+  if (!_modelosDocx[url]) {
+    _modelosDocx[url] = fetch(url).then(r => {
+      if (r.ok) return r.arrayBuffer().then(buf => ({ ok: true, buf }));
+      return { ok: false };
+    }).catch(() => ({ ok: false }));
   }
-  const resp = await fetch('/receitas.docx');
+  const r = await _modelosDocx[url];
+  if (!r.ok) { delete _modelosDocx[url]; return { ok: false, arrayBuffer: async () => new ArrayBuffer(0) }; }
+  return { ok: true, arrayBuffer: async () => r.buf.slice(0) };
+}
+
+async function preencherReceitasDocx({ nome, prontuario, maeNome, idade, sexo, medicacoes }) {
+  await carregarJSZip();
+  const resp = await buscarModeloDocx('/receitas.docx');
   if (!resp.ok) throw new Error('Modelo Word nao encontrado');
   const buf = await resp.arrayBuffer();
   const zip = await window.JSZip.loadAsync(buf);
@@ -529,17 +559,60 @@ function detectarMedicacoesControladas(medicacoesTexto) {
   return encontradas;
 }
 
-async function preencherExamesDocx({ nome, prontuario, maeNome, idade, sexo, exames }) {
-  if (!window.JSZip) {
-    await new Promise((res, rej) => {
-      const s = document.createElement('script');
-      s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
-      s.onload = res;
-      s.onerror = () => rej(new Error('Falha ao carregar JSZip'));
-      document.head.appendChild(s);
+// Nome de arquivo padronizado: "TIPO - Nome_Do_Paciente - dd-mm-aaaa.docx" (data local, evita sobrescrever/"(1)").
+function nomeArquivoDocumento(tipo, nomePaciente) {
+  const nome = garantirString(nomePaciente).replace(/[^a-zA-ZÀ-ÿ0-9 ]/g, "").trim().replace(/ +/g, "_") || "paciente";
+  const d = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  return tipo + " - " + nome + " - " + pad(d.getDate()) + "-" + pad(d.getMonth() + 1) + "-" + d.getFullYear() + ".docx";
+}
+
+// Uma linha de medicação é controlada? (vai no Receituário de Controle Especial, não na receita simples)
+function ehLinhaControlada(linha) {
+  return detectarMedicacoesControladas(garantirString(linha)).length > 0;
+}
+
+// ---- Solicitação de exames: separa laboratoriais (todos na MESMA folha) dos demais (uma folha para cada) ----
+const EXAMES_LAB_REGEX = /^(laborat[óo]rio|eas\b|rac\b|urocultura|sum[áa]rio de urina|pesquisa de sangue oculto|psa\b|hemograma|glicemia|hemoglobina glicada|hba1c|ureia|creatinina|tsh|t4|vitamina|b12|[áa]cido|cpk|ferro\b|ferritina|colesterol|triglicer|pcr\b|tgo|tgp|bilirrubina|vdrl|anti[- ]|hbsag|eletroforese|reticul[óo]citos|bicarbonato|pth|dhl|tibic|ist\b|ttpa|tp\b|fosfatase|amilase|prote[íi]na|s[óo]dio)/i;
+
+function classificarExame(linha) {
+  const t = garantirString(linha).trim();
+  if (EXAMES_LAB_REGEX.test(t)) return "lab";
+  if (EXAMES_LABORATORIAIS_PADRAO.some(x => x.toLowerCase() === t.toLowerCase())) return "lab";
+  return "esp";
+}
+
+// Transforma o campo "2. Solicito" em itens editáveis. A linha "Laboratório" vira o painel padrão completo.
+function expandirItensExames(texto) {
+  const itens = [];
+  const vistos = new Set();
+  garantirString(texto).split("\n").map(l => l.trim()).filter(Boolean).forEach(linha => {
+    const lista = /^laborat[óo]rio$/i.test(linha) ? EXAMES_LABORATORIAIS_PADRAO : [linha];
+    lista.forEach(nomeExame => {
+      const chave = nomeExame.toLowerCase();
+      if (vistos.has(chave)) return;
+      vistos.add(chave);
+      itens.push({ id: uid(), texto: nomeExame, grupo: classificarExame(nomeExame), marcado: true });
     });
-  }
-  const resp = await fetch('/exames.docx');
+  });
+  return itens;
+}
+
+// Monta as folhas: laboratoriais juntos (em blocos de até maxPorFolha linhas), cada exame especial em folha própria.
+function montarPaginasExames(itens, maxPorFolha) {
+  const max = maxPorFolha || 9;
+  const sel = (itens || []).filter(i => i.marcado && garantirString(i.texto).trim());
+  const labs = sel.filter(i => i.grupo === "lab").map(i => i.texto.trim());
+  const esp = sel.filter(i => i.grupo !== "lab").map(i => i.texto.trim());
+  const paginas = [];
+  for (let k = 0; k < labs.length; k += max) paginas.push(labs.slice(k, k + max).join("\n"));
+  esp.forEach(e => paginas.push(e));
+  return paginas;
+}
+
+async function preencherExamesDocx({ nome, prontuario, maeNome, idade, sexo, exames, paginas }) {
+  await carregarJSZip();
+  const resp = await buscarModeloDocx('/exames.docx');
   if (!resp.ok) throw new Error('Modelo Word de exames nao encontrado');
   const buf = await resp.arrayBuffer();
   const zip = await window.JSZip.loadAsync(buf);
@@ -582,18 +655,48 @@ async function preencherExamesDocx({ nome, prontuario, maeNome, idade, sexo, exa
         const antes = parte.slice(0, sdtContentIdx + 14);
         const content = parte.slice(sdtContentIdx + 14, sdtEndIdx);
         const depois = parte.slice(sdtEndIdx);
-        let first = true;
-        const novoContent = content.replace(/<w:t([^>]*)>[^<]*<\/w:t>/g, (m, attrs) => {
-          if (first) { first = false; return '<w:t' + attrs + '>' + esc + '</w:t>'; }
-          return '<w:t' + attrs + '></w:t>';
-        });
+        let novoContent;
+        if (alias === 'BM_EXAMES' && String(valor).includes('\n')) {
+          // Várias linhas na mesma folha (exames laboratoriais): mesma formatação do campo, com quebras de linha
+          const rPrMatch = content.match(/<w:rPr>[\s\S]*?<\/w:rPr>/);
+          const rPr = rPrMatch ? rPrMatch[0] : '';
+          novoContent = String(valor).split('\n').map(l => l.trim()).filter(Boolean).map((linha, idx) => {
+            const escLinha = linha.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+            const quebra = idx > 0 ? ('<w:r>' + rPr + '<w:br/></w:r>') : '';
+            return quebra + '<w:r>' + rPr + '<w:t xml:space="preserve">' + escLinha + '</w:t></w:r>';
+          }).join('');
+        } else {
+          let first = true;
+          novoContent = content.replace(/<w:t([^>]*)>[^<]*<\/w:t>/g, (m, attrs) => {
+            if (first) { first = false; return '<w:t' + attrs + '>' + esc + '</w:t>'; }
+            return '<w:t' + attrs + '></w:t>';
+          });
+        }
         return '<w:sdt>' + antes + novoContent + depois;
       }).join('');
     });
+    // Folha com várias linhas (laboratoriais): cada linha extra ocupa o espaço de um parágrafo em branco do quadro
+    // "DADOS CLÍNICOS", que é encolhido na mesma medida — assim a folha continua cabendo em UMA página (com assinaturas).
+    const nLinhas = String(exameUnico || '').split('\n').filter(l => l.trim()).length;
+    if (nLinhas > 1) {
+      const iDados = xmlVia.indexOf('DADOS CLÍNICOS');
+      const iLinha = iDados >= 0 ? xmlVia.indexOf('<w:tr>', iDados) : -1;
+      const iFim = iLinha >= 0 ? xmlVia.indexOf('</w:tc>', iLinha) : -1;
+      if (iFim > iLinha) {
+        let regiao = xmlVia.slice(iLinha, iFim);
+        const vazios = (regiao.match(/<w:p [\s\S]*?<\/w:p>/g) || []).filter(pg => !/<w:t[ >]/.test(pg));
+        const remover = Math.min(nLinhas - 1, Math.max(0, vazios.length - 2)); // mantém pelo menos 2 linhas em branco
+        vazios.slice(vazios.length - remover).forEach(pg => { regiao = regiao.replace(pg, ''); });
+        xmlVia = xmlVia.slice(0, iLinha) + regiao + xmlVia.slice(iFim);
+      }
+    }
     return xmlVia;
   }
 
-  const listaExames = garantirString(exames).split('\n').map(l => l.trim()).filter(Boolean);
+  // "paginas": cada item vira UMA folha (pode ter várias linhas). Sem "paginas", mantém o comportamento antigo: uma folha por linha de "exames".
+  const listaExames = Array.isArray(paginas)
+    ? paginas.map(l => garantirString(l).trim()).filter(Boolean)
+    : garantirString(exames).split('\n').map(l => l.trim()).filter(Boolean);
   const examesFinal = listaExames.length > 0 ? listaExames : ['.'];
 
   const vias = examesFinal.map((exameUnico, idx) => {
@@ -624,16 +727,8 @@ async function preencherExamesDocx({ nome, prontuario, maeNome, idade, sexo, exa
 // página entre elas — mesmo mecanismo de duplicação usado nos exames.
 // ============================================================
 async function preencherReceitaControladaDocx({ medicoNome, medicoCrm, paciente, prescricao }) {
-  if (!window.JSZip) {
-    await new Promise((res, rej) => {
-      const s = document.createElement('script');
-      s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
-      s.onload = res;
-      s.onerror = () => rej(new Error('Falha ao carregar JSZip'));
-      document.head.appendChild(s);
-    });
-  }
-  const resp = await fetch('/receita_controlada.docx');
+  await carregarJSZip();
+  const resp = await buscarModeloDocx('/receita_controlada.docx');
   if (!resp.ok) throw new Error('Modelo Word de receituário controlado nao encontrado');
   const buf = await resp.arrayBuffer();
   const zip = await window.JSZip.loadAsync(buf);
@@ -748,6 +843,31 @@ const ORIENTACOES_POR_COMORBIDADE = {
   "Glaucoma": "Uso rigoroso e contínuo do colírio, sem interrupção (mesmo sem sintomas); não atrasar horários das gotas; acompanhamento oftalmológico regular para controle da pressão intraocular.",
   "Déficit auditivo A/E": "Uso do aparelho auditivo se prescrito; falar de frente e pausadamente ao se comunicar; ambiente com menos ruído de fundo; avaliar risco de isolamento social associado.",
 };
+
+// Pacotes de exames: um clique acrescenta todos ao campo "2. Solicito" do Plano (conferir e ajustar conforme o caso).
+const PACOTES_EXAMES_PADRAO = [
+  { nome: "Check-up do idoso", itens: ["HEMOGRAMA COMPLETO","UREIA E CREATININA","SÓDIO, POTÁSSIO, CLORO, MAGNÉSIO, FÓSFORO, CÁLCIO","TGO, TGP","GLICEMIA DE JEJUM","HEMOGLOBINA GLICADA","COLESTEROL TOTAL E FRAÇÕES","TRIGLICERÍDEOS","TSH, T4 LIVRE","VITAMINA B12","VITAMINA D","SUMÁRIO DE URINA","RELAÇÃO ALBUMINA CREATININA - URINA ISOLADA"] },
+  { nome: "Anemia", itens: ["HEMOGRAMA COMPLETO","RETICULÓCITOS","FERRO","FERRITINA","IST","TIBIC","VITAMINA B12","ÁCIDO FÓLICO","DHL","UREIA E CREATININA","TSH, T4 LIVRE","PCR"] },
+  { nome: "Demência", itens: ["HEMOGRAMA COMPLETO","UREIA E CREATININA","SÓDIO, POTÁSSIO, CLORO, MAGNÉSIO, FÓSFORO, CÁLCIO","TGO, TGP","GLICEMIA DE JEJUM","TSH, T4 LIVRE","VITAMINA B12","ÁCIDO FÓLICO","VITAMINA D","VDRL","ANTI-HIV","RNM crânio s/c"] },
+  { nome: "Fragilidade / sarcopenia", itens: ["HEMOGRAMA COMPLETO","UREIA E CREATININA","PROTEÍNA TOTAL E FRAÇÕES","VITAMINA D","TSH, T4 LIVRE","VITAMINA B12","DMO (Densitometria mineral óssea)"] },
+];
+
+// Lista de medicações comuns na geriatria, só para autocompletar o NOME/apresentação ao digitar (o esquema de horários é digitado por você).
+const MEDICACOES_COMUNS = [
+  "Losartana 50 mg","Losartana 25 mg","Enalapril 10 mg","Captopril 25 mg","Valsartana 80 mg","Olmesartana 20 mg","Anlodipino 5 mg","Anlodipino 10 mg","Nifedipino retard 20 mg",
+  "Hidroclorotiazida 25 mg","Clortalidona 12,5 mg","Indapamida 1,5 mg","Furosemida 40 mg","Espironolactona 25 mg","Atenolol 50 mg","Metoprolol succinato 50 mg","Carvedilol 6,25 mg","Bisoprolol 2,5 mg",
+  "Sacubitril/Valsartana 49/51 mg","Dapagliflozina 10 mg","Empagliflozina 10 mg","Digoxina 0,25 mg","Amiodarona 200 mg",
+  "Metformina 500 mg","Metformina XR 500 mg","Glicazida MR 30 mg","Linagliptina 5 mg","Vildagliptina 50 mg","Sitagliptina 100 mg","Insulina glargina","Insulina NPH",
+  "AAS 100 mg","Clopidogrel 75 mg","Rivaroxabana 20 mg","Rivaroxabana 15 mg","Apixabana 5 mg","Apixabana 2,5 mg","Varfarina 5 mg",
+  "Sinvastatina 20 mg","Sinvastatina 40 mg","Atorvastatina 20 mg","Atorvastatina 40 mg","Rosuvastatina 10 mg","Rosuvastatina 20 mg","Ezetimiba 10 mg",
+  "Omeprazol 20 mg","Pantoprazol 40 mg","Levotiroxina 25 mcg","Levotiroxina 50 mcg","Levotiroxina 75 mcg","Levotiroxina 100 mcg",
+  "Alendronato 70 mg","Colecalciferol 7.000 UI","Colecalciferol 50.000 UI","Carbonato de cálcio 500 mg","Sulfato ferroso 40 mg","Ácido fólico 5 mg","Vitamina B12 1.000 mcg","Prednisona 20 mg",
+  "Sertralina 50 mg","Escitalopram 10 mg","Citalopram 20 mg","Mirtazapina 15 mg","Venlafaxina 75 mg","Duloxetina 30 mg","Trazodona 50 mg",
+  "Quetiapina 25 mg","Risperidona 0,5 mg","Haloperidol 1 mg","Donepezila 5 mg","Donepezila 10 mg","Rivastigmina adesivo 9 mg","Memantina 10 mg","Galantamina 8 mg",
+  "Levodopa/Benserazida 100/25 mg","Pramipexol 0,25 mg","Gabapentina 300 mg","Pregabalina 75 mg","Clonazepam 0,5 mg","Melatonina 3 mg",
+  "Tansulosina 0,4 mg","Finasterida 5 mg","Dutasterida 0,5 mg","Mirabegrona 50 mg",
+  "Dipirona 500 mg","Paracetamol 750 mg","Tramadol 50 mg","Ondansetrona 4 mg","Lactulose 667 mg/mL","Polietilenoglicol 4000 (Muvinlax)",
+];
 
 const PREVENCAO_ESPECIFICA = {
   "HAS": ["MAPA 24h","ECG","ECOTT (se HVE ou IC)","BNP (se suspeita de IC)","Polissonografia (se suspeita de SAOS)"],
@@ -2788,6 +2908,10 @@ export default function App() {
   const [medicacoesSelecionadasHeader, setMedicacoesSelecionadasHeader] = useState([]);
   const [medicacoesAdicionaisHeader, setMedicacoesAdicionaisHeader] = useState("");
   const [showReceitaControlada, setShowReceitaControlada] = useState(false);
+  const [prescricaoCtrlTexto, setPrescricaoCtrlTexto] = useState("");
+  const [medsEmUsoHeader, setMedsEmUsoHeader] = useState([]);
+  const [showExamesModal, setShowExamesModal] = useState(false);
+  const [itensExames, setItensExames] = useState([]);
   const [gerandoReceitaControlada, setGerandoReceitaControlada] = useState(false);
   const [medicoNomeCtrl, setMedicoNomeCtrl] = useState(() => storageGet(localStorage, 'medicoNomeReceitaControlada', ''));
   const [medicoCrmCtrl, setMedicoCrmCtrl] = useState(() => storageGet(localStorage, 'medicoCrmReceitaControlada', ''));
@@ -2795,6 +2919,13 @@ export default function App() {
   function salvarMedicoCrmCtrl(v) { setMedicoCrmCtrl(v); storageSet(localStorage, 'medicoCrmReceitaControlada', v); }
 
   const saveTimers = useRef({});
+
+  // Pré-carrega JSZip e os modelos Word assim que o usuário entra: a primeira geração fica instantânea.
+  useEffect(() => {
+    if (!autenticado) return;
+    carregarJSZip().catch(() => {});
+    ['/receitas.docx', '/exames.docx', '/receita_controlada.docx'].forEach(u => { buscarModeloDocx(u); });
+  }, [autenticado]);
 
   const [recarregarTick, setRecarregarTick] = useState(0);
 
@@ -3445,6 +3576,105 @@ export default function App() {
     setView("record");
   }
 
+  function baixarBlob(blob, nome) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = nome;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  // Receita simples (Word) com a lista de medicações informada — inclui controladas, se estiverem na lista
+  async function gerarReceitaWord(meds) {
+    const i = activePatient.ident;
+    const idade = calcIdade(i.dn);
+    // Guarda a lista final para a "Lista de remédios simplificada"
+    updateActiveConsulta(p => ({ ...p, ultimaReceitaMeds: meds }));
+    const blob = await preencherReceitasDocx({
+      nome: i.nome || "", prontuario: i.prontuario || "",
+      maeNome: i.maeNome || "", idade: idade != null ? idade : "",
+      sexo: i.sexo || "", medicacoes: transformarPosologiaTexto(meds.join("\n")),
+    });
+    baixarBlob(blob, nomeArquivoDocumento("RECEITA", i.nome));
+  }
+
+  function abrirAjusteReceita() {
+    const medsLista = (activeConsulta?.medicacoesTexto || "").split("\n").filter(l => l.trim());
+    setMedsEmUsoHeader(medsLista);
+    setMedicacoesSelecionadasHeader(medsLista);
+    setShowPrescricaoHeader(true);
+  }
+
+  // Receita em 1 clique: usa todas as medicações em uso da consulta (a janela "ajustar" continua disponível)
+  async function gerarReceitaRapida() {
+    const meds = (activeConsulta?.medicacoesTexto || "").split("\n").filter(l => l.trim());
+    if (meds.length === 0) { abrirAjusteReceita(); return; }
+    try { await gerarReceitaWord(meds); }
+    catch (e) { alert("Erro ao gerar receita: " + e.message); }
+  }
+
+  function imprimirReceitaRapida() {
+    const meds = (activeConsulta?.medicacoesTexto || "").split("\n").filter(l => l.trim());
+    if (meds.length === 0) { alert("Nenhuma medicação na lista desta consulta."); return; }
+    updateActiveConsulta(p => ({ ...p, ultimaReceitaMeds: meds }));
+    setPrintDoc({ type: "receitaRapida", meds });
+  }
+
+  // Exames (Word): "paginas" já vem agrupado (laboratoriais juntos, especiais um por folha)
+  async function gerarExamesWord(paginas) {
+    const i = activePatient.ident;
+    const idadeAtual = calcIdade(i.dn);
+    const blob = await preencherExamesDocx({
+      nome: i.nome || "", prontuario: i.prontuario || "",
+      maeNome: i.maeNome || "", idade: idadeAtual != null ? idadeAtual : "",
+      sexo: i.sexo || "", paginas,
+    });
+    baixarBlob(blob, nomeArquivoDocumento("EXAMES", i.nome));
+  }
+
+  function abrirModalExames() {
+    const examesTexto = (activeConsulta?.plano || {}).solicito || "";
+    if (!examesTexto.trim()) { alert('Nenhum exame preenchido no campo "2. Solicito" do Plano ainda.'); return; }
+    setItensExames(expandirItensExames(examesTexto));
+    setShowExamesModal(true);
+  }
+
+  // Um clique: receita + receituário controlado (se houver controlada e médico/CRM salvos) + exames (se houver "Solicito")
+  async function gerarTodosDocumentos() {
+    if (!activePatient || !activeConsulta) return;
+    const feitos = [];
+    const avisos = [];
+    const pausa = ms => new Promise(r => setTimeout(r, ms));
+    try {
+      const meds = (activeConsulta.medicacoesTexto || "").split("\n").filter(l => l.trim());
+      if (meds.length > 0) { await gerarReceitaWord(meds); feitos.push("Receita"); await pausa(600); }
+      else avisos.push("Receita: sem medicações na lista.");
+
+      const controladas = detectarMedicacoesControladas(activeConsulta.medicacoesTexto);
+      if (controladas.length > 0) {
+        if (!medicoNomeCtrl.trim() || !medicoCrmCtrl.trim()) {
+          avisos.push("Receituário controlado: preencha nome e CRM uma vez no botão \"Receituário Controlado\" (ficam salvos).");
+        } else {
+          const blobC = await preencherReceitaControladaDocx({
+            medicoNome: medicoNomeCtrl, medicoCrm: medicoCrmCtrl, paciente: activePatient.ident?.nome || "",
+            prescricao: transformarPosologiaTexto(controladas.map(m => m.linha).join("\n")),
+          });
+          baixarBlob(blobC, nomeArquivoDocumento("RECEITUARIO CONTROLADO", activePatient.ident?.nome));
+          feitos.push("Receituário controlado"); await pausa(600);
+        }
+      }
+
+      const examesTexto = (activeConsulta.plano || {}).solicito || "";
+      if (examesTexto.trim()) {
+        const paginas = montarPaginasExames(expandirItensExames(examesTexto));
+        await gerarExamesWord(paginas); feitos.push("Exames");
+      } else avisos.push("Exames: campo \"2. Solicito\" do Plano vazio.");
+    } catch (e) {
+      avisos.push("Erro: " + e.message);
+    }
+    alert((feitos.length ? "Gerado: " + feitos.join(", ") + ".\n" : "Nada foi gerado.\n") + (avisos.length ? "\n" + avisos.join("\n") : ""));
+  }
+
   function baixarReceitasWord(patient) {
     const idade = calcIdade(patient.ident.dn);
     const hoje = new Date().toLocaleDateString('pt-BR');
@@ -3717,11 +3947,8 @@ export default function App() {
               <i className={"ti " + (consultaCopiada ? "ti-check" : "ti-copy")} aria-hidden="true"></i>{consultaCopiada ? "Copiado!" : "Copiar consulta"}
             </button>
             <button
-              onClick={() => {
-                const medsLista = (activeConsulta?.medicacoesTexto || "").split("\n").filter(l => l.trim());
-                setMedicacoesSelecionadasHeader(medsLista);
-                setShowPrescricaoHeader(true);
-              }}
+              onClick={gerarReceitaRapida}
+              title="Gera a receita com todas as medicações em uso desta consulta"
               style={{
                 padding: "8px 16px", borderRadius: "8px", fontSize: "14px",
                 border: "0.5px solid var(--color-border-tertiary)",
@@ -3732,6 +3959,15 @@ export default function App() {
             >
               <i className="ti ti-file-word" aria-hidden="true"></i>Gerar receita
             </button>
+            <button onClick={abrirAjusteReceita} title="Escolher medicações, incluir adicionais ou favoritas" style={{ padding: "8px 10px", borderRadius: "8px", fontSize: "13px", border: "0.5px solid var(--color-border-tertiary)", background: "transparent", color: "var(--color-text-primary)", display: "flex", alignItems: "center", gap: "4px" }}>
+              <i className="ti ti-adjustments" aria-hidden="true"></i>Ajustar
+            </button>
+            <button onClick={imprimirReceitaRapida} title="Imprimir a receita direto, sem abrir o Word" style={{ padding: "8px 10px", borderRadius: "8px", fontSize: "13px", border: "0.5px solid var(--color-border-tertiary)", background: "transparent", color: "var(--color-text-primary)", display: "flex", alignItems: "center", gap: "4px" }}>
+              <i className="ti ti-printer" aria-hidden="true"></i>Imprimir
+            </button>
+            <button onClick={gerarTodosDocumentos} title="Gera receita, receituário controlado (se houver) e exames de uma vez" style={{ padding: "8px 14px", borderRadius: "8px", fontSize: "14px", fontWeight: 600, border: "0.5px solid var(--color-border-info)", background: "var(--color-background-info)", color: "var(--color-text-info)", display: "flex", alignItems: "center", gap: "6px" }}>
+              <i className="ti ti-files" aria-hidden="true"></i>Gerar documentos da consulta
+            </button>
             {(() => {
               const controladasAtuais = detectarMedicacoesControladas(activeConsulta?.medicacoesTexto);
               const temControladas = controladasAtuais.length > 0;
@@ -3739,6 +3975,7 @@ export default function App() {
                 <button
                   onClick={() => {
                     if (!temControladas) { alert('Nenhuma medicação controlada identificada na lista de medicações desta consulta.\n\nSe você usa uma marca comercial que não está sendo reconhecida, digite o nome genérico (ex: "Clonazepam" em vez de outra marca) ou avise para eu adicionar o reconhecimento dessa marca.'); return; }
+                    setPrescricaoCtrlTexto(transformarPosologiaTexto(controladasAtuais.map(m => m.linha).join("\n")));
                     setShowReceitaControlada(true);
                   }}
                   style={{
@@ -3769,31 +4006,7 @@ export default function App() {
             </button>
             <button
               disabled={gerandoExames}
-              onClick={async () => {
-                const i = activePatient.ident;
-                const idadeAtual = calcIdade(i.dn);
-                const examesTexto = (activeConsulta.plano || {}).solicito || "";
-                if (!examesTexto.trim()) { alert('Nenhum exame preenchido no campo "2. Solicito" do Plano ainda.'); return; }
-                setGerandoExames(true);
-                try {
-                  const blob = await preencherExamesDocx({
-                    nome: i.nome || "", prontuario: i.prontuario || "",
-                    maeNome: i.maeNome || "", idade: idadeAtual != null ? idadeAtual : "",
-                    sexo: i.sexo || "", exames: examesTexto,
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = `Solicitacao_Exames_${(i.nome || 'paciente').replace(/\s+/g, '_')}.docx`;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                } catch (e) {
-                  console.error(e);
-                  alert('Erro ao gerar solicitação de exames: ' + e.message);
-                } finally {
-                  setGerandoExames(false);
-                }
-              }}
+              onClick={abrirModalExames}
               style={{
                 padding: "8px 16px", borderRadius: "8px", fontSize: "14px",
                 border: "0.5px solid var(--color-border-tertiary)",
@@ -3840,20 +4053,27 @@ export default function App() {
               onInserir={(texto) => setMedicacoesAdicionaisHeader(prev => prev ? prev + "\n" + texto : texto)}
             />
 
-            {medicacoesSelecionadasHeader.length > 0 && (
+            {medsEmUsoHeader.length > 0 && (
               <div style={{ marginBottom: "14px" }}>
-                <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "8px" }}>Medicações em uso — selecione as que entram na receita:</div>
-                {medicacoesSelecionadasHeader.map((med, i) => {
-                  const [selecionadas, setSelecionadas] = [medicacoesSelecionadasHeader, setMedicacoesSelecionadasHeader];
-                  const marcada = selecionadas.includes(med);
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
+                  <div style={{ fontSize: "13px", fontWeight: 600 }}>Medicações em uso — selecione as que entram na receita:</div>
+                  <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+                    <button type="button" style={{ fontSize: "11px" }} onClick={() => setMedicacoesSelecionadasHeader(medsEmUsoHeader)}>Todas</button>
+                    <button type="button" style={{ fontSize: "11px" }} onClick={() => setMedicacoesSelecionadasHeader([])}>Nenhuma</button>
+                  </div>
+                </div>
+                {medsEmUsoHeader.map((med, i) => {
+                  const marcada = medicacoesSelecionadasHeader.includes(med);
                   return (
                     <label key={i} style={{ display: "flex", alignItems: "flex-start", gap: "8px", fontSize: "13px", marginBottom: "6px", cursor: "pointer" }}>
-                      <input type="checkbox" defaultChecked onChange={e => {
+                      <input type="checkbox" checked={marcada} onChange={e => {
                         setMedicacoesSelecionadasHeader(prev =>
-                          e.target.checked ? [...prev, med] : prev.filter(m => m !== med)
+                          e.target.checked ? (prev.includes(med) ? prev : [...prev, med]) : prev.filter(m => m !== med)
                         );
                       }} style={{ marginTop: "2px" }} />
-                      <span>{med}</span>
+                      <span>
+                        {med}
+                      </span>
                     </label>
                   );
                 })}
@@ -3897,21 +4117,17 @@ export default function App() {
               <button onClick={() => {
                 const todasMeds = [...medicacoesSelecionadasHeader, ...medicacoesAdicionaisHeader.split("\n").filter(l => l.trim())];
                 if (todasMeds.length === 0) { alert("Selecione ao menos uma medicação."); return; }
-                const i = activePatient.ident;
-                const idade = calcIdade(i.dn);
-                const nomeArq = "RECEITA - " + (i.nome || "paciente").replace(/[^a-zA-ZÀ-ÿ0-9 ]/g,"").trim().replace(/ +/g,"_") + "_" + new Date().toLocaleDateString("pt-BR").replace(/\//g,"-") + ".docx";
-                // Salva a lista final da receita na consulta, para uso na Lista de Remédios Simplificada
                 updateActiveConsulta(p => ({ ...p, ultimaReceitaMeds: todasMeds }));
-                preencherReceitasDocx({
-                  nome: i.nome || "", prontuario: i.prontuario || "",
-                  maeNome: i.maeNome || "", idade: idade != null ? idade : "",
-                  sexo: i.sexo || "", medicacoes: transformarPosologiaTexto(todasMeds.join("\n")),
-                }).then(blob => {
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement("a");
-                  a.href = url; a.download = nomeArq;
-                  document.body.appendChild(a); a.click(); document.body.removeChild(a);
-                  URL.revokeObjectURL(url);
+                setShowPrescricaoHeader(false);
+                setMedicacoesAdicionaisHeader("");
+                setPrintDoc({ type: "receitaRapida", meds: todasMeds });
+              }} style={{ fontSize: "13px", display: "flex", alignItems: "center", gap: "6px" }}>
+                <i className="ti ti-printer" aria-hidden="true"></i>Imprimir
+              </button>
+              <button onClick={() => {
+                const todasMeds = [...medicacoesSelecionadasHeader, ...medicacoesAdicionaisHeader.split("\n").filter(l => l.trim())];
+                if (todasMeds.length === 0) { alert("Selecione ao menos uma medicação."); return; }
+                gerarReceitaWord(todasMeds).then(() => {
                   setShowPrescricaoHeader(false);
                   setMedicacoesAdicionaisHeader("");
                 }).catch(e => alert("Erro ao gerar receita: " + e.message));
@@ -3925,6 +4141,7 @@ export default function App() {
       {showReceitaControlada && activePatient && activeConsulta && (() => {
         const medicacoesControladasAtual = detectarMedicacoesControladas(activeConsulta.medicacoesTexto);
         const prescricaoSugerida = transformarPosologiaTexto(medicacoesControladasAtual.map(m => m.linha).join("\n"));
+        const prescricaoCtrlFinal = prescricaoCtrlTexto;
         return (
           <div style={{ position: "fixed", inset: 0, zIndex: 60, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px", overflowY: "auto" }}>
             <div style={{ background: "var(--color-background-primary)", borderRadius: "12px", width: "100%", maxWidth: "560px", padding: "24px", maxHeight: "90vh", overflowY: "auto" }}>
@@ -3944,8 +4161,9 @@ export default function App() {
                 <Field label="Nome completo do médico"><input value={medicoNomeCtrl} onChange={e => salvarMedicoNomeCtrl(e.target.value)} placeholder="Dra. Bruna Maia" /></Field>
                 <Field label="CRM/UF"><input value={medicoCrmCtrl} onChange={e => salvarMedicoCrmCtrl(e.target.value)} placeholder="Ex: 12345 PE" /></Field>
               </Row>
-              <Field label="Prescrição (edite se necessário)">
-                <textarea rows={6} value={prescricaoSugerida} readOnly style={{ background: "var(--color-background-secondary)" }} />
+              <Field label="Prescrição (edite se necessário — apague as linhas que não devem entrar)">
+                <textarea rows={8} value={prescricaoCtrlTexto} onChange={e => setPrescricaoCtrlTexto(e.target.value)} />
+                <button type="button" style={{ fontSize: "11px", marginTop: "4px" }} onClick={() => setPrescricaoCtrlTexto(prescricaoSugerida)}>Restaurar sugestão automática</button>
               </Field>
               <div style={{ fontSize: "11px", color: "var(--color-text-tertiary)", marginBottom: "10px" }}>
                 Campo "Endereço" do paciente e demais campos manuais (identificação do comprador/fornecedor) ficam em branco no documento para preenchimento no ato da dispensação, conforme o modelo oficial.
@@ -3956,15 +4174,16 @@ export default function App() {
                   disabled={gerandoReceitaControlada}
                   onClick={async () => {
                     if (!medicoNomeCtrl.trim() || !medicoCrmCtrl.trim()) { alert("Preencha nome do médico e CRM/UF antes de gerar."); return; }
+                    if (!prescricaoCtrlFinal.trim()) { alert("A prescrição está vazia. Use \"Restaurar sugestão automática\" ou digite a prescrição."); return; }
                     setGerandoReceitaControlada(true);
                     try {
                       const blob = await preencherReceitaControladaDocx({
-                        medicoNome: medicoNomeCtrl, medicoCrm: medicoCrmCtrl, paciente: activePatient?.ident?.nome || "", prescricao: prescricaoSugerida,
+                        medicoNome: medicoNomeCtrl, medicoCrm: medicoCrmCtrl, paciente: activePatient?.ident?.nome || "", prescricao: prescricaoCtrlFinal,
                       });
                       const url = URL.createObjectURL(blob);
                       const a = document.createElement('a');
                       a.href = url;
-                      a.download = `Receituario_Controle_Especial_${(activePatient?.ident?.nome || 'paciente').replace(/\s+/g, '_')}.docx`;
+                      a.download = nomeArquivoDocumento("RECEITUARIO CONTROLADO", activePatient?.ident?.nome);
                       a.click();
                       URL.revokeObjectURL(url);
                       setShowReceitaControlada(false);
@@ -3978,6 +4197,70 @@ export default function App() {
                   style={{ fontSize: "13px", display: "flex", alignItems: "center", gap: "6px", opacity: gerandoReceitaControlada ? 0.6 : 1 }}
                 >
                   <i className={gerandoReceitaControlada ? "ti ti-loader-2" : "ti ti-file-word"} aria-hidden="true"></i>{gerandoReceitaControlada ? "Gerando..." : "Baixar Word (2 vias)"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+      {showExamesModal && activePatient && (() => {
+        const atualizar = (id, patch) => setItensExames(prev => prev.map(x => x.id === id ? { ...x, ...patch } : x));
+        const paginasPrev = montarPaginasExames(itensExames);
+        const labs = itensExames.filter(x => x.grupo === "lab");
+        const esp = itensExames.filter(x => x.grupo !== "lab");
+        const linhaItem = (it) => (
+          <div key={it.id} style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
+            <input type="checkbox" checked={it.marcado} onChange={e => atualizar(it.id, { marcado: e.target.checked })} />
+            <input value={it.texto} onChange={e => atualizar(it.id, { texto: e.target.value })} style={{ flex: 1, fontSize: "12px" }} />
+            <button type="button" title={it.grupo === "lab" ? "Mover para folha própria" : "Mover para a folha dos laboratoriais"} onClick={() => atualizar(it.id, { grupo: it.grupo === "lab" ? "esp" : "lab" })} style={{ fontSize: "11px" }}>↔</button>
+          </div>
+        );
+        const fechar = () => setShowExamesModal(false);
+        return (
+          <div style={{ position: "fixed", inset: 0, zIndex: 60, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: "24px", overflowY: "auto" }}>
+            <div style={{ background: "var(--color-background-primary)", borderRadius: "12px", width: "100%", maxWidth: "620px", padding: "24px", maxHeight: "90vh", overflowY: "auto" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+                <div style={{ fontWeight: 600, fontSize: "15px" }}>🧪 Solicitação de exames</div>
+                <button onClick={fechar}><i className="ti ti-x" aria-hidden="true"></i></button>
+              </div>
+              <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginBottom: "12px" }}>
+                Desmarque o que não quer pedir, edite o texto, ou use ↔ para mudar o exame de folha. Laboratoriais saem todos na mesma folha; os demais, uma folha para cada.
+              </div>
+              {labs.length > 0 && (
+                <div style={{ marginBottom: "14px" }}>
+                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Laboratoriais — mesma folha</div>
+                  {labs.map(linhaItem)}
+                </div>
+              )}
+              {esp.length > 0 && (
+                <div style={{ marginBottom: "14px" }}>
+                  <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px" }}>Imagem, procedimentos e outros — uma folha para cada</div>
+                  {esp.map(linhaItem)}
+                </div>
+              )}
+              <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginBottom: "10px" }}>
+                Serão geradas <strong>{paginasPrev.length}</strong> folha(s).
+              </div>
+              <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+                <button onClick={fechar} style={{ fontSize: "13px" }}>Cancelar</button>
+                <button
+                  disabled={paginasPrev.length === 0}
+                  onClick={() => { fechar(); setPrintDoc({ type: "examesRapido", paginas: paginasPrev }); }}
+                  style={{ fontSize: "13px", display: "flex", alignItems: "center", gap: "6px" }}
+                >
+                  <i className="ti ti-printer" aria-hidden="true"></i>Imprimir
+                </button>
+                <button
+                  disabled={gerandoExames || paginasPrev.length === 0}
+                  onClick={async () => {
+                    setGerandoExames(true);
+                    try { await gerarExamesWord(paginasPrev); fechar(); }
+                    catch (e) { console.error(e); alert("Erro ao gerar solicitação de exames: " + e.message); }
+                    finally { setGerandoExames(false); }
+                  }}
+                  style={{ fontSize: "13px", display: "flex", alignItems: "center", gap: "6px", opacity: gerandoExames ? 0.6 : 1 }}
+                >
+                  <i className={gerandoExames ? "ti ti-loader-2" : "ti ti-file-word"} aria-hidden="true"></i>{gerandoExames ? "Gerando..." : "Baixar Word"}
                 </button>
               </div>
             </div>
@@ -6102,6 +6385,7 @@ function MedicacoesTab({ consulta, updateConsulta, patient }) {
           onChange={e => updateConsulta(p => ({ ...p, medicacoesTexto: e.target.value }))}
           placeholder={"Liste as medicações em uso, uma por linha. Ex:\nLosartana 50mg - 1cp pela manhã e à noite\nAAS 100mg - 1cp após almoço"}
         />
+        <SugestoesMedicacao texto={texto} onEscolher={novo => updateConsulta(p => ({ ...p, medicacoesTexto: novo }))} />
       </SectionCard>
 
       <SectionCard title="Medicações de uso prévio / descontinuadas" icon="ti-notes" defaultOpen={false}>
@@ -9728,6 +10012,52 @@ function PlanoTab({ consulta, updateConsulta, patient }) {
     set(campo, linhas.join("\n"));
   }
 
+  // Acrescenta vários itens ao campo "Solicito" sem duplicar
+  function adicionarItensSolicito(itens) {
+    const linhas = (pl.solicito || "").split("\n").map(l => l.trim()).filter(Boolean);
+    const existentes = new Set(linhas.map(l => l.toLowerCase()));
+    itens.forEach(it => { if (!existentes.has(it.toLowerCase())) { linhas.push(it); existentes.add(it.toLowerCase()); } });
+    set("solicito", linhas.join("\n"));
+  }
+
+  const [pacotesPersonalizados, setPacotesPersonalizados] = useState(() => {
+    try { const v = JSON.parse(storageGet(localStorage, "pacotesExamesPersonalizados", "[]")); return Array.isArray(v) ? v.map(x => ({ ...x, personalizado: true })) : []; }
+    catch (e) { return []; }
+  });
+  function gravarPacotes(lista) {
+    setPacotesPersonalizados(lista);
+    storageSet(localStorage, "pacotesExamesPersonalizados", JSON.stringify(lista.map(({ nome, itens }) => ({ nome, itens }))));
+  }
+  function salvarPacoteAtual() {
+    const itens = (pl.solicito || "").split("\n").map(l => l.trim()).filter(Boolean);
+    if (itens.length === 0) { alert("Escreva ou marque os exames no campo acima antes de salvar como pacote."); return; }
+    const nome = (window.prompt("Nome do pacote:") || "").trim();
+    if (!nome) return;
+    gravarPacotes([...pacotesPersonalizados.filter(p => p.nome.toLowerCase() !== nome.toLowerCase()), { nome, itens, personalizado: true }]);
+  }
+  function removerPacotePersonalizado(nome) {
+    if (!window.confirm('Excluir o pacote "' + nome + '"?')) return;
+    gravarPacotes(pacotesPersonalizados.filter(p => p.nome !== nome));
+  }
+
+  // Exames sugeridos pelas comorbidades ativas (sem condições entre parênteses; só o que ainda não é uma opção fixa acima)
+  const examesSugeridosComorbidade = (() => {
+    const prob = consulta.problemas || {};
+    const vistos = new Set();
+    const out = [];
+    Object.keys(PREVENCAO_ESPECIFICA).forEach(k => {
+      if (!prob[k]) return;
+      PREVENCAO_ESPECIFICA[k].forEach(it => {
+        const limpo = it.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+        if (!limpo || /^exame dos p[eé]s$/i.test(limpo) || /^fib-4$/i.test(limpo)) return;
+        const chave = limpo.toLowerCase();
+        if (vistos.has(chave)) return;
+        vistos.add(chave); out.push(limpo);
+      });
+    });
+    return out;
+  })();
+
   function isChecked(campo, item) {
     const atual = pl[campo] || "";
     return atual.split("\n").map(l => l.trim()).some(l => l.toLowerCase() === item.toLowerCase());
@@ -9769,6 +10099,28 @@ function PlanoTab({ consulta, updateConsulta, patient }) {
               </span>
             ))}
           </div>
+          <div style={{ fontSize: "11px", color: "var(--color-text-tertiary)", margin: "4px 0 4px" }}>Pacotes (1 clique acrescenta todos os exames):</div>
+          <div style={checkStyle}>
+            {[...PACOTES_EXAMES_PADRAO, ...pacotesPersonalizados].map(pc => (
+              <span key={pc.nome} style={{ ...chipStyle(false), background: "var(--color-background-info)", color: "var(--color-text-info)" }} onClick={() => adicionarItensSolicito(pc.itens)}>
+                + {pc.nome}
+                {pc.personalizado && <span title="Excluir este pacote" style={{ marginLeft: "4px", opacity: 0.7 }} onClick={e => { e.stopPropagation(); removerPacotePersonalizado(pc.nome); }}>×</span>}
+              </span>
+            ))}
+            <span style={{ ...chipStyle(false), borderStyle: "dashed" }} onClick={salvarPacoteAtual} title="Salva os exames escritos acima como um pacote seu (fica neste navegador)">💾 Salvar o atual como pacote</span>
+          </div>
+          {examesSugeridosComorbidade.length > 0 && (
+            <>
+              <div style={{ fontSize: "11px", color: "var(--color-text-tertiary)", margin: "4px 0 4px" }}>Sugeridos pelas comorbidades desta consulta:</div>
+              <div style={checkStyle}>
+                {examesSugeridosComorbidade.map(ex => (
+                  <span key={ex} style={chipStyle(isChecked("solicito", ex))} onClick={() => toggleOpcao("solicito", ex)}>
+                    {isChecked("solicito", ex) && <i className="ti ti-check" style={{ fontSize: "11px" }} />}{ex}
+                  </span>
+                ))}
+              </div>
+            </>
+          )}
           <textarea rows={3} value={pl.solicito || ""} onChange={e => set("solicito", e.target.value)} placeholder="Detalhe os exames solicitados..." />
         </Field>
 
@@ -11419,6 +11771,8 @@ function ListaMedicacoesSimplificada({ patient, consulta, onClose }) {
 
 function PrintDocRenderer({ doc, patient, consulta, onClose, ambulatorio, nomeAmbulatorioSelecionado }) {
   if (doc.type === "consultaCompleta") return <ConsultaCompletaPrint patient={patient} consulta={consulta} onClose={onClose} ambulatorio={ambulatorio} nomeAmbulatorioSelecionado={nomeAmbulatorioSelecionado} />;
+  if (doc.type === "receitaRapida") return <ReceitaRapidaPrint patient={patient} meds={doc.meds} onClose={onClose} />;
+  if (doc.type === "examesRapido") return <ExamesRapidoPrint patient={patient} paginas={doc.paginas} onClose={onClose} />;
   if (doc.type === "sugestoesIA") return <SugestoesCondutaIA patient={patient} consulta={consulta} onClose={onClose} />;
   if (doc.type === "listaMedicacoesSimplificada") return <ListaMedicacoesSimplificada patient={patient} consulta={consulta} onClose={onClose} />;
   return null;
@@ -11483,6 +11837,82 @@ function ReceitaPrint({ patient, consulta, receitaId, onClose }) {
         </div>
       )}
       <DocFooter />
+    </PrintShell>
+  );
+}
+
+// Autocompletar: enquanto você digita o nome na ÚLTIMA linha, sugere medicações comuns; clicar completa a linha.
+function sugerirMedicacoes(textoCompleto, limite) {
+  const norm = t => garantirString(t).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+  const linhas = garantirString(textoCompleto).split("\n");
+  const ultima = linhas[linhas.length - 1] || "";
+  const q = norm(ultima);
+  if (q.length < 2) return [];
+  return MEDICACOES_COMUNS.filter(m => { const n = norm(m); return n.startsWith(q) && n !== q; }).slice(0, limite || 6);
+}
+
+function SugestoesMedicacao({ texto, onEscolher }) {
+  const lista = sugerirMedicacoes(texto, 6);
+  if (lista.length === 0) return null;
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "6px", alignItems: "center" }}>
+      <span style={{ fontSize: "11px", color: "var(--color-text-tertiary)" }}>Sugestões:</span>
+      {lista.map(m => (
+        <button
+          key={m} type="button"
+          onClick={() => {
+            const linhas = garantirString(texto).split("\n");
+            linhas[linhas.length - 1] = m + " ";
+            onEscolher(linhas.join("\n"));
+          }}
+          style={{ fontSize: "12px", padding: "3px 10px", borderRadius: "14px", border: "0.5px solid var(--color-border-info)", background: "var(--color-background-info)", color: "var(--color-text-info)" }}
+        >{m}</button>
+      ))}
+    </div>
+  );
+}
+
+// Impressão rápida da receita simples (sem passar pelo Word)
+function ReceitaRapidaPrint({ patient, meds, onClose }) {
+  const linhas = separarMedicacoesComEspaco(
+    transformarPosologiaTexto(garantirString((meds || []).join("\n"))).split("\n").map(l => l.trim()).filter(Boolean)
+  );
+  const i = patient.ident || {};
+  return (
+    <PrintShell title="Receituário" onClose={onClose}>
+      <DocHeader title="RECEITUÁRIO" />
+      <div style={{ marginBottom: "4px" }}><strong>Paciente:</strong> {i.nome || ""}</div>
+      <div style={{ marginBottom: "14px", fontSize: "12px" }}>
+        {i.prontuario ? <>Prontuário: {i.prontuario} · </>: null}{i.maeNome ? <>Mãe: {i.maeNome} · </> : null}Data: {new Date().toLocaleDateString("pt-BR")}
+      </div>
+      <div style={{ textAlign: "center", marginBottom: "14px" }}>USO ORAL</div>
+      <div style={{ paddingLeft: "8px" }}>
+        {linhas.map((l, k) => l === "" ? <div key={k} style={{ height: "10px" }} /> : <div key={k} style={{ marginBottom: "2px", fontWeight: /^TOMAR\b/i.test(l) ? 400 : 600 }}>{l}</div>)}
+      </div>
+      <DocFooter />
+    </PrintShell>
+  );
+}
+
+// Impressão rápida das solicitações de exames: uma folha por item de "paginas" (laboratoriais podem ter várias linhas)
+function ExamesRapidoPrint({ patient, paginas, onClose }) {
+  const i = patient.ident || {};
+  const idade = calcIdade(i.dn);
+  const lista = (paginas && paginas.length) ? paginas : ["."];
+  return (
+    <PrintShell title="Solicitação de exames" onClose={onClose}>
+      {lista.map((pg, k) => (
+        <div key={k} style={{ pageBreakAfter: k < lista.length - 1 ? "always" : "auto", breakAfter: k < lista.length - 1 ? "page" : "auto" }}>
+          <DocHeader title="SOLICITAÇÃO DE EXAMES" />
+          <div style={{ marginBottom: "4px" }}><strong>Paciente:</strong> {i.nome || ""}</div>
+          <div style={{ marginBottom: "14px", fontSize: "12px" }}>
+            {i.prontuario ? <>Prontuário: {i.prontuario} · </> : null}{idade != null ? <>Idade: {idade} · </> : null}{i.sexo ? <>Sexo: {i.sexo} · </> : null}Setor: GERIATRIA · Data: {new Date().toLocaleDateString("pt-BR")}
+          </div>
+          <div style={{ fontWeight: 700, marginBottom: "6px" }}>EXAME SOLICITADO</div>
+          <div style={{ paddingLeft: "8px", whiteSpace: "pre-wrap" }}>{pg}</div>
+          <DocFooter />
+        </div>
+      ))}
     </PrintShell>
   );
 }
